@@ -1,10 +1,12 @@
 // Package cliproxy reads the credentials a CLIProxyAPI server holds through
-// its management API.
+// its management API, and sends requests upstream as one of them.
 //
-// Nothing here logs the management key, a token, or a raw listing.
+// Nothing here logs the management key, a token, a raw listing, or an
+// upstream response.
 package cliproxy
 
 import (
+	"bytes"
 	"context"
 	"encoding/json"
 	"errors"
@@ -12,7 +14,6 @@ import (
 	"io"
 	"net/http"
 	"os/exec"
-	"strconv"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -22,6 +23,11 @@ import (
 const (
 	// AuthFilesPath lists the credentials the proxy holds.
 	AuthFilesPath = "/v0/management/auth-files"
+	// APICallPath makes the proxy send a request upstream as one credential.
+	APICallPath = "/v8/management/requests/api-call"
+	// TokenPlaceholder stands for the credential's token in an api-call
+	// request: the proxy replaces it before sending upstream.
+	TokenPlaceholder = "$TOKEN$"
 	// DefaultKeyService is the keychain service holding the management key.
 	DefaultKeyService = "cliproxyapi-management"
 
@@ -39,22 +45,12 @@ type Credential struct {
 	AuthIndex string
 	Status    string
 	Disabled  bool
-	Quota     Quota
-}
-
-// Quota is what the proxy last recorded of a credential's rate-limit
-// response headers. Reading it costs nothing upstream; it is only as new as
-// the last request the proxy sent with that credential.
-type Quota struct {
-	ObservedAt time.Time         // zero when the proxy has recorded nothing
-	Signals    map[string]string // canonical header name to value
-}
-
-// Signal returns one recorded header, matching its name case-insensitively
-// as HTTP does.
-func (q Quota) Signal(name string) (string, bool) {
-	v, ok := q.Signals[http.CanonicalHeaderKey(name)]
-	return v, ok
+	// QuotaCooldownUntil is when the proxy will use the credential again, for a
+	// credential-wide suspension caused by quota: the latest retry_at among
+	// cooldowns of scope "credential" and reason "credential_quota". Zero when
+	// there is none. The listing's next_retry_after is not used: the proxy also
+	// sets it for error backoffs that say nothing about quota.
+	QuotaCooldownUntil time.Time
 }
 
 // Client talks to one CLIProxyAPI management API.
@@ -103,7 +99,8 @@ func (c *Client) do(req *http.Request) (*http.Response, error) {
 	return nil, fmt.Errorf("cliproxy: %s %s: %s", req.Method, req.URL.Path, resp.Status)
 }
 
-// Credentials lists the auth files the proxy holds.
+// Credentials lists the auth files the proxy holds. The listing carries
+// tokens, so it is decoded and dropped, never logged.
 func (c *Client) Credentials(ctx context.Context) ([]Credential, error) {
 	req, err := http.NewRequestWithContext(ctx, http.MethodGet, c.url(AuthFilesPath), nil)
 	if err != nil {
@@ -124,10 +121,11 @@ func (c *Client) Credentials(ctx context.Context) ([]Credential, error) {
 			AuthIndex string `json:"auth_index"`
 			Status    string `json:"status"`
 			Disabled  bool   `json:"disabled"`
-			Quota     struct {
-				ObservedAt string                     `json:"observed_at"`
-				Signals    map[string]json.RawMessage `json:"signals"`
-			} `json:"quota"`
+			Cooldowns []struct {
+				Scope   string `json:"scope"`
+				Reason  string `json:"reason"`
+				RetryAt string `json:"retry_at"`
+			} `json:"cooldowns"`
 		} `json:"files"`
 	}
 	if err := json.NewDecoder(resp.Body).Decode(&listing); err != nil {
@@ -141,56 +139,117 @@ func (c *Client) Credentials(ctx context.Context) ([]Credential, error) {
 		if provider == "" {
 			provider = f.Type
 		}
-		creds = append(creds, Credential{
+		cred := Credential{
 			Name:      f.Name,
 			Provider:  provider,
 			Email:     f.Email,
 			AuthIndex: f.AuthIndex,
 			Status:    f.Status,
 			Disabled:  f.Disabled,
-			Quota:     decodeQuota(f.Quota.ObservedAt, f.Quota.Signals),
-		})
+		}
+		for _, cd := range f.Cooldowns {
+			if cd.Scope != "credential" || cd.Reason != "credential_quota" {
+				continue
+			}
+			if t, err := time.Parse(time.RFC3339, cd.RetryAt); err == nil && t.After(cred.QuotaCooldownUntil) {
+				cred.QuotaCooldownUntil = t
+			}
+		}
+		creds = append(creds, cred)
 	}
 	return creds, nil
 }
 
-func decodeQuota(observedAt string, raw map[string]json.RawMessage) Quota {
-	var q Quota
-	if t, err := time.Parse(time.RFC3339Nano, observedAt); err == nil {
-		q.ObservedAt = t
-	}
-	if len(raw) > 0 {
-		q.Signals = make(map[string]string, len(raw))
-		for name, value := range raw {
-			if v, ok := signalValue(value); ok {
-				q.Signals[http.CanonicalHeaderKey(name)] = v
-			}
-		}
-	}
-	return q
+// CredentialTransport returns a RoundTripper that sends each request upstream
+// as the credential with the given auth index, through the proxy's api-call.
+// The request should carry TokenPlaceholder where the token goes. The response
+// is the upstream's: any status the upstream answered, including 4xx and 5xx,
+// comes back as a response, and only a failure of the proxy itself is an error.
+func (c *Client) CredentialTransport(authIndex string) http.RoundTripper {
+	return credentialTransport{client: c, authIndex: authIndex}
 }
 
-// signalValue reads one recorded header value. The proxy writes strings; a
-// list (a header sent more than once) yields its first value, and a bare
-// number or bool its text.
-func signalValue(raw json.RawMessage) (string, bool) {
-	var s string
-	if json.Unmarshal(raw, &s) == nil {
-		return strings.TrimSpace(s), true
+type credentialTransport struct {
+	client    *Client
+	authIndex string
+}
+
+type apiCallRequest struct {
+	AuthIndex string            `json:"auth_index"`
+	Method    string            `json:"method"`
+	URL       string            `json:"url"`
+	Header    map[string]string `json:"header,omitempty"`
+	Data      string            `json:"data,omitempty"`
+}
+
+type apiCallResponse struct {
+	StatusCode int                 `json:"status_code"`
+	Header     map[string][]string `json:"header"`
+	Body       string              `json:"body"`
+}
+
+func (t credentialTransport) RoundTrip(req *http.Request) (*http.Response, error) {
+	var data []byte
+	if req.Body != nil {
+		var err error
+		data, err = io.ReadAll(req.Body)
+		req.Body.Close()
+		if err != nil {
+			return nil, fmt.Errorf("cliproxy: reading request body: %w", err)
+		}
 	}
-	var list []string
-	if json.Unmarshal(raw, &list) == nil && len(list) > 0 {
-		return strings.TrimSpace(list[0]), true
+	call := apiCallRequest{
+		AuthIndex: t.authIndex,
+		Method:    req.Method,
+		URL:       req.URL.String(),
+		Header:    make(map[string]string, len(req.Header)),
+		Data:      string(data),
 	}
-	var n json.Number
-	if json.Unmarshal(raw, &n) == nil {
-		return n.String(), true
+	for name, values := range req.Header {
+		call.Header[name] = strings.Join(values, ", ")
 	}
-	var b bool
-	if json.Unmarshal(raw, &b) == nil {
-		return strconv.FormatBool(b), true
+	payload, err := json.Marshal(call)
+	if err != nil {
+		return nil, fmt.Errorf("cliproxy: encoding api-call: %w", err)
 	}
-	return "", false
+
+	post, err := http.NewRequestWithContext(req.Context(), http.MethodPost, t.client.url(APICallPath), bytes.NewReader(payload))
+	if err != nil {
+		return nil, fmt.Errorf("cliproxy: %w", err)
+	}
+	post.Header.Set("Content-Type", "application/json")
+	resp, err := t.client.do(post)
+	if err != nil {
+		return nil, err
+	}
+	defer resp.Body.Close()
+
+	var answer apiCallResponse
+	// Deliberately not the body: it holds the upstream's answer for an account.
+	if err := json.NewDecoder(resp.Body).Decode(&answer); err != nil {
+		return nil, errors.New("cliproxy: api-call answer is not valid JSON")
+	}
+	if answer.StatusCode == 0 {
+		return nil, errors.New("cliproxy: api-call answer has no status_code")
+	}
+
+	header := make(http.Header, len(answer.Header))
+	for name, values := range answer.Header {
+		for _, v := range values {
+			header.Add(name, v)
+		}
+	}
+	return &http.Response{
+		StatusCode:    answer.StatusCode,
+		Status:        fmt.Sprintf("%d %s", answer.StatusCode, http.StatusText(answer.StatusCode)),
+		Header:        header,
+		Body:          io.NopCloser(strings.NewReader(answer.Body)),
+		ContentLength: int64(len(answer.Body)),
+		Request:       req,
+		Proto:         "HTTP/1.1",
+		ProtoMajor:    1,
+		ProtoMinor:    1,
+	}, nil
 }
 
 // keyGeneration counts management 401s. Key sources compare it with the

@@ -75,19 +75,15 @@ type claudeProfile struct {
 }
 
 // cliproxyConfig points the exporter at a CLIProxyAPI server, whose
-// credentials are polled as extra accounts. An empty URL turns that off.
+// credentials are read as extra accounts. An empty URL turns that off.
 type cliproxyConfig struct {
 	URL        string `yaml:"url"`
 	KeyService string `yaml:"key_service"`
 	Relist     string `yaml:"relist"`
-	MaxAge     string `yaml:"max_age"`
 }
 
 func (cc cliproxyConfig) validate() error {
 	if _, err := positiveDuration("relist", cc.Relist); err != nil {
-		return err
-	}
-	if _, err := positiveDuration("max_age", cc.MaxAge); err != nil {
 		return err
 	}
 	if cc.URL == "" {
@@ -105,14 +101,6 @@ func (cc cliproxyConfig) validate() error {
 
 func (cc cliproxyConfig) relistInterval() time.Duration {
 	d, _ := positiveDuration("relist", cc.Relist)
-	return d
-}
-
-// maxAge is how old a remote account's recorded quota may be and still be
-// shown. The record is only as new as the last request the proxy sent with
-// that credential.
-func (cc cliproxyConfig) maxAge() time.Duration {
-	d, _ := positiveDuration("max_age", cc.MaxAge)
 	return d
 }
 
@@ -189,7 +177,6 @@ func defaultConfig() config {
 		CLIProxy: cliproxyConfig{
 			KeyService: cliproxy.DefaultKeyService,
 			Relist:     "5m",
-			MaxAge:     "6h",
 		},
 		ClaudeProfiles: []claudeProfile{implicitClaudeProfile()},
 	}
@@ -247,7 +234,6 @@ func loadConfig(path string) (config, error) {
 			URL        *string `yaml:"url"`
 			KeyService *string `yaml:"key_service"`
 			Relist     *string `yaml:"relist"`
-			MaxAge     *string `yaml:"max_age"`
 		} `yaml:"cliproxy"`
 		ClaudeProfiles *[]struct {
 			ConfigDir *string `yaml:"config_dir"`
@@ -288,9 +274,6 @@ func loadConfig(path string) (config, error) {
 		}
 		if cp.Relist != nil {
 			cfg.CLIProxy.Relist = *cp.Relist
-		}
-		if cp.MaxAge != nil {
-			cfg.CLIProxy.MaxAge = *cp.MaxAge
 		}
 		if err := cfg.CLIProxy.validate(); err != nil {
 			return cfg, fmt.Errorf("cliproxy: %w", err)
@@ -340,10 +323,10 @@ func localIdentity(id string) func() string {
 // refresh is on, keeps that item's token alive.
 func claudeProviderFor(p claudeProfile) (provider.Provider, func() string) {
 	if p.Chain {
-		return provider.NewClaude(provider.ClaudeSource{}), provider.ClaudeLoginEmail
+		return provider.NewClaude(provider.ClaudeSource{ReadPlan: true}), provider.ClaudeLoginEmail
 	}
 	src := provider.NewClaudeKeychainSource(p.ConfigDir, p.Refresh)
-	cs := provider.ClaudeSource{Token: src.Token}
+	cs := provider.ClaudeSource{Token: src.Token, ReadPlan: true}
 	if p.Refresh {
 		cs.Refresh = src.ForceRefresh
 	}
@@ -444,8 +427,8 @@ func main() {
 			Key:     cliproxy.KeychainKey(cfg.CLIProxy.KeyService),
 			HTTP:    &http.Client{Timeout: reconcileTimeout},
 		}
-		mc.enableRemote(client, remoteFactories(cfg), cfg.CLIProxy.relistInterval())
-		log.Printf("cliproxy at %s (relist %s, max_age %s)", cfg.CLIProxy.URL, cfg.CLIProxy.relistInterval(), cfg.CLIProxy.maxAge())
+		mc.enableRemote(client, remoteFactories(cfg, client), cfg.CLIProxy.relistInterval())
+		log.Printf("cliproxy at %s (relist %s; remote accounts are read on the claude interval)", cfg.CLIProxy.URL, cfg.CLIProxy.relistInterval())
 	}
 
 	reg := prometheus.NewRegistry()

@@ -163,20 +163,20 @@ func writeClaudeIdentity(t *testing.T, dir, email string) {
 	}
 }
 
-// A local profile for an account the proxy also holds suppresses the remote
-// header state for that account, through planRemote's local-login check.
-func TestLocalClaudeProfileSuppressesRemote(t *testing.T) {
+// A local profile for an account the proxy also holds does not hide the
+// proxy's credential: both are read, and the collector picks the fresh one.
+func TestLocalClaudeProfileKeepsRemote(t *testing.T) {
 	h := newRemoteHarness(t)
 	h.mc.addLocal(provider.NewClaude(provider.ClaudeSource{}), func() string { return "alli@sibilance.io" }, 20*time.Minute, 75*time.Minute)
 
 	h.lister.set([]cliproxy.Credential{
-		withQuota(claudeCred("claude-alli", "alli@sibilance.io"), time.Now(), "0.3", "0.08"),
-		withQuota(claudeCred("claude-other", "other@example.com"), time.Now(), "0.1", "0.2"),
+		claudeCred("claude-alli", "alli@sibilance.io"),
+		claudeCred("claude-other", "other@example.com"),
 	}, nil)
 	h.reconcile(t)
 
-	if got := h.remoteNames(); strings.Join(got, ",") != "claude-other" {
-		t.Fatalf("remote = %v, want only other (alli is local)", got)
+	if got := h.remoteNames(); strings.Join(got, ",") != "claude-alli,claude-other" {
+		t.Fatalf("remote = %v, want alli and other", got)
 	}
 }
 

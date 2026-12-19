@@ -75,7 +75,6 @@ cliproxy:               # read accounts held by CLIProxyAPI; empty url turns it 
   url: http://127.0.0.1:8317
   key_service: cliproxyapi-management   # keychain item with the management key
   relist: 5m                            # how often to re-read its credentials
-  max_age: 6h                           # oldest recorded quota still shown
 claude_profiles:        # which local Claude logins to poll; absent = just the default one
   - config_dir: ~/.claude          # the default login; identity from ~/.claude.json
   - config_dir: ~/.claude-alli     # a second login under its own CLAUDE_CONFIG_DIR
@@ -90,16 +89,17 @@ local logins are polled directly, with the account read from each profile's `.cl
 
 `headroom-exporter -refresh-profile <config_dir>` refreshes one configured, refreshing profile once and prints the new expiry, to check the setup by hand. duplicate or missing `config_dir`s are refused at startup.
 
-CLIProxyAPI accounts are never polled upstream. the proxy records the `anthropic-ratelimit-unified-*` headers of the last response it got for each credential, and the exporter reads that record from its credential listing. so a remote account has Session and Weekly only (no per-model limits, no credits), and the numbers change only when traffic flows through the proxy. the data's age is the record's `observed_at`, which is what `llm_scrape_timestamp_seconds` shows and what `cliproxy.max_age` counts from. a window whose reset has passed since then reads 0. only claude credentials are read; disabled ones and accounts that are also logged in locally are skipped.
+CLIProxyAPI accounts that hold claude credentials are read from Anthropic's usage endpoint through the proxy's api-call, as that credential, on the `claude` interval and `max_age`. a remote account has the same categories, extra usage and credits as a local login, plus its plan. when the proxy holds an account in a credential-wide quota cooldown and its own read is stale, the quota series read used up until the cooldown ends, while `llm_scrape_fresh` stays 0 and `llm_scrape_timestamp_seconds` stays the last read, so a stale read is still visible. an account with both a local login and a proxy credential is read both ways, and the newest successful reading wins. a window whose reset time has passed since the reading reads 0, with no pacing, until the next read. the proxy is asked for its credentials every `cliproxy.relist`; disabled ones and ones with no `auth_index` are skipped, and only claude credentials are read.
 
 | metric | labels |
 |--------|--------|
 | `llm_quota_{utilization,glide,headroom,sleep_recovery,adjusted_headroom}_ratio`, `llm_quota_{glide,headroom}_hours`, `llm_quota_reset_timestamp_seconds`, `llm_quota_window_seconds` | provider, account, category |
 | `llm_extra_{utilization,glide}_ratio`, `llm_extra_{used,limit}_dollars` | provider, account |
 | `llm_credit_{limit,used,remaining}_dollars`, `llm_credit_expiry_timestamp_seconds` | provider, account, credit |
+| `llm_plan_info` (always 1) | provider, account, plan |
 | `llm_scrape_success`, `llm_scrape_fresh`, `llm_scrape_timestamp_seconds` | provider, account |
 
-`account` is the lowercased login email, or `unknown`. quota, extra and credit series are left out once a poller's data is older than its `max_age`. `llm_scrape_success` is 0 after a failed attempt, or for a remote account the proxy has no record for yet.
+`account` is the lowercased login email, or `unknown`. quota, extra and credit series are left out once a poller's data is older than its `max_age`. `llm_plan_info` is left out when the plan is unknown. `llm_scrape_success` is 0 after a failed attempt, including a remote account's read through the proxy.
 
 ## requirements
 

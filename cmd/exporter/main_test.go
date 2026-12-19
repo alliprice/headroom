@@ -47,7 +47,7 @@ func TestDefaultConfig(t *testing.T) {
 	for id, d := range defaultDurations {
 		assertProviderDurations(t, cfg, id, d[0], d[1])
 	}
-	if cfg.CLIProxy.URL != "" || cfg.CLIProxy.KeyService != "cliproxyapi-management" || cfg.CLIProxy.relistInterval() != 5*time.Minute || cfg.CLIProxy.maxAge() != 6*time.Hour {
+	if cfg.CLIProxy.URL != "" || cfg.CLIProxy.KeyService != "cliproxyapi-management" || cfg.CLIProxy.relistInterval() != 5*time.Minute {
 		t.Fatalf("cliproxy defaults = %#v", cfg.CLIProxy)
 	}
 }
@@ -154,18 +154,18 @@ func TestLoadConfigCLIProxy(t *testing.T) {
 		t.Fatal(err)
 	}
 	if cfg.CLIProxy.URL != "http://127.0.0.1:8317" || cfg.CLIProxy.KeyService != "cliproxyapi-management" ||
-		cfg.CLIProxy.relistInterval() != 5*time.Minute || cfg.CLIProxy.maxAge() != 6*time.Hour {
+		cfg.CLIProxy.relistInterval() != 5*time.Minute {
 		t.Fatalf("cliproxy = %#v", cfg.CLIProxy)
 	}
 
-	cfg, err = loadTestConfig(t, "cliproxy:\n  url: http://proxy:1\n  key_service: other\n  relist: 90s\n  max_age: 2h\n")
+	cfg, err = loadTestConfig(t, "cliproxy:\n  url: http://proxy:1\n  key_service: other\n  relist: 90s\n")
 	if err != nil {
 		t.Fatal(err)
 	}
-	if cfg.CLIProxy.KeyService != "other" || cfg.CLIProxy.relistInterval() != 90*time.Second || cfg.CLIProxy.maxAge() != 2*time.Hour {
+	if cfg.CLIProxy.KeyService != "other" || cfg.CLIProxy.relistInterval() != 90*time.Second {
 		t.Fatalf("cliproxy = %#v", cfg.CLIProxy)
 	}
-	// The remote max_age is the proxy's own; provider timings stay put.
+	// Remote accounts follow the provider's timings, which stay put.
 	assertProviderDurations(t, cfg, "claude", 20*time.Minute, 75*time.Minute)
 
 	for _, yaml := range []string{"", "cliproxy: null", "cliproxy: {}", "cliproxy:\n  url: ''"} {
@@ -179,13 +179,27 @@ func TestLoadConfigCLIProxy(t *testing.T) {
 	}
 }
 
+// Remote accounts are read on the claude interval and max_age, so the old
+// cliproxy max_age means nothing; a config that still has one must load.
+func TestLoadConfigIgnoresRemovedCLIProxyMaxAge(t *testing.T) {
+	for _, yaml := range []string{
+		"cliproxy: {max_age: 6h}",
+		"cliproxy:\n  url: http://127.0.0.1:8317\n  max_age: forever\n",
+	} {
+		cfg, err := loadTestConfig(t, yaml)
+		if err != nil {
+			t.Fatalf("%q: %v", yaml, err)
+		}
+		if cfg.CLIProxy.relistInterval() != 5*time.Minute {
+			t.Fatalf("%q: relist = %s, want the default 5m", yaml, cfg.CLIProxy.relistInterval())
+		}
+	}
+}
+
 func TestLoadConfigRejectsBadCLIProxy(t *testing.T) {
 	for _, tt := range []struct{ name, yaml, want string }{
 		{"zero relist", "cliproxy:\n  relist: 0s", "relist"},
 		{"bad relist", "cliproxy:\n  relist: soon", "relist"},
-		{"zero max_age", "cliproxy:\n  max_age: 0s", "max_age"},
-		{"bad max_age", "cliproxy:\n  max_age: forever", "max_age"},
-		{"empty max_age", "cliproxy:\n  max_age: ''", "max_age"},
 		{"no scheme", "cliproxy:\n  url: 127.0.0.1:8317", "url"},
 		{"no host", "cliproxy:\n  url: 'http://'", "url"},
 		{"empty key service", "cliproxy:\n  url: http://127.0.0.1:8317\n  key_service: ''", "key_service"},

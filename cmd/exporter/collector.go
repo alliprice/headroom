@@ -2,7 +2,6 @@ package main
 
 import (
 	"errors"
-	"fmt"
 	"log"
 	"sort"
 	"strings"
@@ -19,6 +18,7 @@ var (
 	quotaLabels  = []string{"provider", "account", "category"}
 	scrapeLabels = []string{"provider", "account"}
 	creditLabels = []string{"provider", "account", "credit"}
+	planLabels   = []string{"provider", "account", "plan"}
 
 	descUtilization = prometheus.NewDesc(
 		"llm_quota_utilization_ratio",
@@ -121,6 +121,12 @@ var (
 		scrapeLabels, nil,
 	)
 
+	descPlanInfo = prometheus.NewDesc(
+		"llm_plan_info",
+		"Subscription plan of the account (value is always 1)",
+		planLabels, nil,
+	)
+
 	allDescs = []*prometheus.Desc{
 		descUtilization, descGlide, descHeadroom,
 		descGlideHours, descHeadroomHours,
@@ -128,6 +134,7 @@ var (
 		descResetTimestamp, descWindowSeconds,
 		descExtraUtilization, descExtraGlide, descExtraUsed, descExtraLimit,
 		descCreditLimit, descCreditUsed, descCreditRemaining, descCreditExpiry,
+		descPlanInfo,
 		descScrapeSuccess, descScrapeFresh, descScrapeTimestamp,
 	}
 )
@@ -174,19 +181,28 @@ type providerState struct {
 	// identity, for a local login, names the account it is using. It is read
 	// again before every poll, since the person can log in as someone else.
 	identity func() string
-	// onIdentityChange runs after identity names a different account.
-	onIdentityChange func()
 
-	// remote marks a state read from CLIProxyAPI. It has no polling loop of
-	// its own: each credential listing hands it the latest record.
+	// remote marks a state that reads an account through a credential
+	// CLIProxyAPI holds. It polls like a local one; each credential listing
+	// only hands it the proxy's current view of that credential.
 	remote bool
 
-	mu          sync.RWMutex
-	account     string
-	credential  cliproxy.Credential // remote only, replaced on every listing
-	lastResult  *provider.FetchResult
-	lastFetch   time.Time // when the cached data was true
-	lastSuccess bool
+	// cooldown, when set, stands in for the usage of a stale state whose
+	// credential the proxy holds in a quota cooldown. It gets the last result
+	// (nil when there is none), the cooldown's end, and the listing time at
+	// which the state first saw that end.
+	cooldown func(last *provider.FetchResult, until, since time.Time) *provider.FetchResult
+
+	mu         sync.RWMutex
+	account    string
+	credential cliproxy.Credential // remote only, replaced on every listing
+	listedAt   time.Time           // remote only, when the latest listing was read
+	// cooldownSince is the listing time at which the credential's current
+	// QuotaCooldownUntil was first seen.
+	cooldownSince time.Time
+	lastResult    *provider.FetchResult
+	lastFetch     time.Time // when the cached data was true
+	lastSuccess   bool
 
 	stop     chan struct{}
 	stopOnce sync.Once
@@ -208,14 +224,18 @@ func newLocalState(p provider.Provider, identity func() string, interval, maxAge
 }
 
 func newRemoteState(p provider.Provider, cred cliproxy.Credential, interval, maxAge time.Duration) *providerState {
-	return &providerState{
+	s := &providerState{
 		prov:       p,
 		interval:   interval,
 		maxAge:     maxAge,
 		remote:     true,
 		credential: cred,
 		account:    accountLabel(cred.Email),
+		stop:       make(chan struct{}),
 	}
+	s.listedAt = time.Now()
+	s.cooldownSince = s.listedAt
+	return s
 }
 
 // currentCredential returns the credential from the latest listing.
@@ -225,17 +245,18 @@ func (s *providerState) currentCredential() cliproxy.Credential {
 	return s.credential
 }
 
-func (s *providerState) setCredential(cred cliproxy.Credential) {
+// setCredential records the proxy's current view of the credential, read at
+// listedAt, and returns the time of the listing it replaces. A cooldown end it
+// has not seen before is first seen at listedAt.
+func (s *providerState) setCredential(cred cliproxy.Credential, listedAt time.Time) (previous time.Time) {
 	s.mu.Lock()
-	s.credential = cred
-	s.mu.Unlock()
-}
-
-// markFailed records a failed attempt without touching the cache.
-func (s *providerState) markFailed() {
-	s.mu.Lock()
-	s.lastSuccess = false
-	s.mu.Unlock()
+	defer s.mu.Unlock()
+	previous = s.listedAt
+	if !cred.QuotaCooldownUntil.Equal(s.credential.QuotaCooldownUntil) {
+		s.cooldownSince = listedAt
+	}
+	s.credential, s.listedAt = cred, listedAt
+	return previous
 }
 
 func (s *providerState) key() stateKey {
@@ -321,9 +342,6 @@ func (s *providerState) checkIdentity() {
 
 	if changed {
 		log.Printf("[%s] login changed from %s; cache dropped", s.logName(), accountLabel(previous))
-		if s.onIdentityChange != nil {
-			s.onIdentityChange()
-		}
 	}
 }
 
@@ -351,15 +369,9 @@ func (s *providerState) fetch() error {
 		result = &provider.FetchResult{}
 	}
 
-	now := time.Now()
-	observed := now
-	if !result.ObservedAt.IsZero() {
-		observed = result.ObservedAt
-	}
-
 	s.mu.Lock()
 	s.lastResult = result
-	s.lastFetch = observed
+	s.lastFetch = time.Now()
 	s.lastSuccess = true
 	s.mu.Unlock()
 
@@ -367,11 +379,11 @@ func (s *providerState) fetch() error {
 	if result.Extra != nil {
 		extra = " + extra usage"
 	}
-	age := ""
-	if !result.ObservedAt.IsZero() {
-		age = fmt.Sprintf(" observed %s ago", now.Sub(observed).Round(time.Second))
+	plan := ""
+	if result.Plan != "" {
+		plan = ", plan " + result.Plan
 	}
-	log.Printf("[%s] fetched %d categories, %d credits%s%s", s.logName(), len(result.Categories), len(result.Credits), extra, age)
+	log.Printf("[%s] fetched %d categories, %d credits%s%s", s.logName(), len(result.Categories), len(result.Credits), extra, plan)
 	return nil
 }
 
@@ -382,52 +394,108 @@ func (s *providerState) fresh(now time.Time) bool {
 	return now.Sub(s.lastFetch) <= s.maxAge
 }
 
-// collect emits this state's series. A state whose key is already in seen
-// emits nothing, so two pollers for one account never fail a Gather on
-// duplicate series. A nil seen skips that check.
-func (s *providerState) collect(ch chan<- prometheus.Metric, seen map[stateKey]bool) {
+// reading is what the state's quota series report at now: its own cached
+// result while that is fresh, else, for a state whose credential the proxy
+// holds in a quota cooldown, as confirmed by a listing no older than max_age,
+// the account used up until the cooldown ends, else nothing. fresh is always
+// the state's own: a cooldown reading never makes stale data fresh. The
+// caller holds s.mu.
+func (s *providerState) reading(now time.Time) (res *provider.FetchResult, fresh bool) {
+	if s.fresh(now) {
+		return s.lastResult, true
+	}
+	if until := s.credential.QuotaCooldownUntil; s.cooldown != nil && until.After(now) &&
+		!s.listedAt.IsZero() && now.Sub(s.listedAt) <= s.maxAge {
+		return s.cooldown(s.lastResult, until, s.cooldownSince), false
+	}
+	return nil, false
+}
+
+// stateSnapshot is one state's output, taken under its lock at one instant.
+type stateSnapshot struct {
+	key     stateKey
+	success bool
+	res     *provider.FetchResult // what the quota series report; nil for none
+	at      time.Time             // when the state's own data was true
+	fresh   bool
+}
+
+func (s *providerState) snapshot(now time.Time) stateSnapshot {
 	s.mu.RLock()
 	defer s.mu.RUnlock()
-
-	pid := s.prov.ID
-	account := accountLabel(s.account)
-	if seen != nil {
-		key := stateKey{provider: pid, account: account}
-		if seen[key] {
-			return
-		}
-		seen[key] = true
+	res, fresh := s.reading(now)
+	return stateSnapshot{
+		key:     stateKey{provider: s.prov.ID, account: accountLabel(s.account)},
+		success: s.lastSuccess,
+		res:     res,
+		at:      s.lastFetch,
+		fresh:   fresh,
 	}
-	fresh := s.fresh(time.Now())
+}
+
+// betterThan reports whether snap should be emitted instead of other for one
+// account: a fresh reading beats one that is not, a reading with quota series
+// (a cooldown) beats one without, and then the newest successful read wins.
+// Ties keep other, the earlier state.
+func (snap stateSnapshot) betterThan(other stateSnapshot) bool {
+	rank := func(x stateSnapshot) int {
+		switch {
+		case x.fresh:
+			return 2
+		case x.res != nil:
+			return 1
+		}
+		return 0
+	}
+	if r, o := rank(snap), rank(other); r != o {
+		return r > o
+	}
+	return snap.at.After(other.at)
+}
+
+// emit sends the snapshot's series. A window whose reset time has passed by
+// now has reset since the reading, and the end of the next one is not known,
+// so it reads 0 with no pacing.
+func (snap stateSnapshot) emit(ch chan<- prometheus.Metric, now time.Time) {
+	pid, account := snap.key.provider, snap.key.account
 
 	success := 0.0
-	if s.lastSuccess {
+	if snap.success {
 		success = 1.0
 	}
 	ch <- prometheus.MustNewConstMetric(descScrapeSuccess, prometheus.GaugeValue, success, pid, account)
 
 	freshness := 0.0
-	if fresh {
+	if snap.fresh {
 		freshness = 1.0
 	}
 	ch <- prometheus.MustNewConstMetric(descScrapeFresh, prometheus.GaugeValue, freshness, pid, account)
 
-	if !s.lastFetch.IsZero() {
-		ch <- prometheus.MustNewConstMetric(descScrapeTimestamp, prometheus.GaugeValue, float64(s.lastFetch.Unix()), pid, account)
+	if !snap.at.IsZero() {
+		ch <- prometheus.MustNewConstMetric(descScrapeTimestamp, prometheus.GaugeValue, float64(snap.at.Unix()), pid, account)
 	}
 
-	if !fresh {
+	if snap.res == nil {
 		return
+	}
+	result := snap.res
+
+	if result.Plan != "" {
+		ch <- prometheus.MustNewConstMetric(descPlanInfo, prometheus.GaugeValue, 1, pid, account, result.Plan)
 	}
 
 	// Names are labels, and one repeated label value would fail the Gather
 	// for every provider, so a repeat is dropped.
-	categories := make(map[string]bool, len(s.lastResult.Categories))
-	for _, cat := range s.lastResult.Categories {
+	categories := make(map[string]bool, len(result.Categories))
+	for _, cat := range result.Categories {
 		if categories[cat.Name] {
 			continue
 		}
 		categories[cat.Name] = true
+
+		if t, err := time.Parse(time.RFC3339, cat.ResetsAt); err == nil && !t.After(now) {
+			cat.Utilization, cat.ResetsAt = 0, ""
+		}
 
 		usage := cat.Utilization / 100.0
 		glide := parse.CalcGlideSlope(cat.ResetsAt, cat.WindowSeconds) / 100.0
@@ -454,15 +522,15 @@ func (s *providerState) collect(ch chan<- prometheus.Metric, seen map[stateKey]b
 		}
 	}
 
-	if extra := s.lastResult.Extra; extra != nil {
+	if extra := result.Extra; extra != nil {
 		ch <- prometheus.MustNewConstMetric(descExtraUtilization, prometheus.GaugeValue, extra.Utilization/100.0, pid, account)
 		ch <- prometheus.MustNewConstMetric(descExtraGlide, prometheus.GaugeValue, parse.CalcMonthGlide()/100.0, pid, account)
 		ch <- prometheus.MustNewConstMetric(descExtraUsed, prometheus.GaugeValue, extra.UsedCredits/100.0, pid, account)
 		ch <- prometheus.MustNewConstMetric(descExtraLimit, prometheus.GaugeValue, extra.MonthlyLimit/100.0, pid, account)
 	}
 
-	credits := make(map[string]bool, len(s.lastResult.Credits))
-	for _, credit := range s.lastResult.Credits {
+	credits := make(map[string]bool, len(result.Credits))
+	for _, credit := range result.Credits {
 		if credits[credit.Name] {
 			continue
 		}
@@ -488,10 +556,9 @@ type multiCollector struct {
 	remote map[stateKey]*providerState
 
 	// Remote polling, unset when no proxy is configured.
-	proxy       credentialLister
-	factories   map[string]remoteFactory
-	relist      time.Duration
-	reconcileCh chan struct{}
+	proxy     credentialLister
+	factories map[string]remoteFactory
+	relist    time.Duration
 
 	// startState begins a state's polling loop. Tests replace it.
 	startState func(*providerState)
@@ -508,7 +575,6 @@ func newMultiCollector() *multiCollector {
 // and may be nil when the provider cannot say.
 func (mc *multiCollector) addLocal(p provider.Provider, identity func() string, interval, maxAge time.Duration) *providerState {
 	s := newLocalState(p, identity, interval, maxAge)
-	s.onIdentityChange = mc.triggerReconcile
 	mc.mu.Lock()
 	mc.local = append(mc.local, s)
 	mc.mu.Unlock()
@@ -556,15 +622,27 @@ func (mc *multiCollector) Describe(ch chan<- *prometheus.Desc) {
 	}
 }
 
-// Collect implements prometheus.Collector. Local states go first, so a remote
-// state for an account that is also logged in locally is the one skipped.
+// Collect implements prometheus.Collector. Each (provider, account) emits one
+// state's series: the newest successful reading wins, a fresh one before any
+// other (see betterThan). With equal readings the first state in order wins:
+// local states in registration order, then remote ones sorted by key.
 func (mc *multiCollector) Collect(ch chan<- prometheus.Metric) {
 	local, remote := mc.states()
-	seen := make(map[stateKey]bool, len(local)+len(remote))
-	for _, s := range local {
-		s.collect(ch, seen)
+	now := time.Now()
+	chosen := make(map[stateKey]stateSnapshot, len(local)+len(remote))
+	var order []stateKey
+	for _, s := range append(local, remote...) {
+		snap := s.snapshot(now)
+		held, ok := chosen[snap.key]
+		switch {
+		case !ok:
+			chosen[snap.key] = snap
+			order = append(order, snap.key)
+		case snap.betterThan(held):
+			chosen[snap.key] = snap
+		}
 	}
-	for _, s := range remote {
-		s.collect(ch, seen)
+	for _, key := range order {
+		chosen[key].emit(ch, now)
 	}
 }

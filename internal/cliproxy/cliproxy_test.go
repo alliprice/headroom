@@ -2,7 +2,9 @@ package cliproxy
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
+	"io"
 	"net/http"
 	"net/http/httptest"
 	"os"
@@ -61,67 +63,169 @@ func TestCredentialsDecodesListing(t *testing.T) {
 		t.Fatalf("got %d credentials, want %d", len(creds), len(want))
 	}
 	for i := range want {
-		got := creds[i]
-		got.Quota = Quota{}
-		if !reflect.DeepEqual(got, want[i]) {
-			t.Errorf("credential %d = %#v, want %#v", i, got, want[i])
+		if !reflect.DeepEqual(creds[i], want[i]) {
+			t.Errorf("credential %d = %#v, want %#v", i, creds[i], want[i])
 		}
 	}
 }
 
-// The quota block as CLIProxyAPI records it: the response headers from the
-// last request it sent with the credential, as strings.
-const quotaListingJSON = `{"files":[
-  {"name":"claude-alli.json","provider":"claude","email":"alli@sibilance.io","auth_index":"a",
-   "quota":{"observed_at":"2026-10-31T17:49:01.341846-05:00","signals":{
-     "Anthropic-Ratelimit-Unified-5h-Utilization":"0.32",
-     "anthropic-ratelimit-unified-5h-reset":"1793495400",
-     "Anthropic-Ratelimit-Unified-5h-Status":["allowed","ignored"],
-     "Anthropic-Ratelimit-Unified-7d-Utilization":0.09,
-     "Anthropic-Ratelimit-Unified-Overage-Disabled":true,
-     "Anthropic-Ratelimit-Unified-Odd":{"nested":1}}}},
-  {"name":"claude-new.json","provider":"claude","email":"new@example.com","auth_index":"b"},
-  {"name":"claude-bad-time.json","provider":"claude","email":"x@example.com","auth_index":"c",
-   "quota":{"observed_at":"yesterday","signals":{}}}
+// Cooldowns as the listing serves them: a credential-wide quota suspension,
+// the model-scope entries that come with it, and entries of other reasons.
+const cooldownListingJSON = `{"files":[
+  {"name":"weekly.json","provider":"claude","email":"a@example.com","auth_index":"a","next_retry_after":"2026-12-19T15:00:00Z",
+   "cooldowns":[
+     {"scope":"model","model_key":"claude-opus","reason":"model_quota","retry_at":"2026-12-25T00:00:00Z","remaining_seconds":9},
+     {"scope":"credential","reason":"credential_quota","retry_at":"2026-12-19T14:00:25.001574Z","remaining_seconds":1}]},
+  {"name":"other-reasons.json","provider":"claude","email":"b@example.com","auth_index":"b",
+   "cooldowns":[
+     {"scope":"credential","reason":"auth_error","retry_at":"2026-12-19T14:00:25Z"},
+     {"scope":"model","reason":"credential_quota","retry_at":"2026-12-19T14:00:25Z"}]},
+  {"name":"null.json","provider":"claude","email":"c@example.com","auth_index":"c","cooldowns":null},
+  {"name":"absent.json","provider":"claude","email":"d@example.com","auth_index":"d"},
+  {"name":"two.json","provider":"claude","email":"e@example.com","auth_index":"e",
+   "cooldowns":[
+     {"scope":"credential","reason":"credential_quota","retry_at":"2026-12-19T10:00:00Z"},
+     {"scope":"credential","reason":"credential_quota","retry_at":"2026-12-19T12:00:00Z"},
+     {"scope":"credential","reason":"credential_quota","retry_at":"not a time"}]}
 ]}`
 
-func TestCredentialsDecodesQuota(t *testing.T) {
-	c := newTestClient(t, func(w http.ResponseWriter, r *http.Request) { w.Write([]byte(quotaListingJSON)) })
+func TestCredentialsDecodesQuotaCooldown(t *testing.T) {
+	c := newTestClient(t, func(w http.ResponseWriter, r *http.Request) { w.Write([]byte(cooldownListingJSON)) })
 	creds, err := c.Credentials(context.Background())
 	if err != nil {
 		t.Fatal(err)
 	}
-	if len(creds) != 3 {
-		t.Fatalf("got %d credentials, want 3", len(creds))
+	want := map[string]time.Time{
+		"weekly.json":        time.Date(2026, 12, 19, 14, 0, 25, 1574000, time.UTC),
+		"other-reasons.json": {},
+		"null.json":          {},
+		"absent.json":        {},
+		"two.json":           time.Date(2026, 12, 19, 12, 0, 0, 0, time.UTC),
 	}
-
-	q := creds[0].Quota
-	if want := time.Date(2026, 10, 31, 22, 49, 1, 341846000, time.UTC); !q.ObservedAt.Equal(want) {
-		t.Errorf("ObservedAt = %s, want %s", q.ObservedAt, want)
+	if len(creds) != len(want) {
+		t.Fatalf("got %d credentials, want %d", len(creds), len(want))
 	}
-	for name, want := range map[string]string{
-		"Anthropic-Ratelimit-Unified-5h-Utilization":   "0.32",
-		"Anthropic-Ratelimit-Unified-5h-Reset":         "1793495400", // sent lowercase
-		"anthropic-ratelimit-unified-5h-status":        "allowed",    // asked lowercase; first of a list
-		"Anthropic-Ratelimit-Unified-7d-Utilization":   "0.09",       // a bare number
-		"Anthropic-Ratelimit-Unified-Overage-Disabled": "true",
-	} {
-		if got, ok := q.Signal(name); !ok || got != want {
-			t.Errorf("Signal(%s) = %q, %v; want %q", name, got, ok, want)
+	for _, cred := range creds {
+		if got := cred.QuotaCooldownUntil; !got.Equal(want[cred.Name]) {
+			t.Errorf("%s QuotaCooldownUntil = %s, want %s", cred.Name, got, want[cred.Name])
 		}
 	}
-	if _, ok := q.Signal("Anthropic-Ratelimit-Unified-Odd"); ok {
-		t.Error("an object-valued signal was kept")
+}
+
+// apiCallRecord is what the proxy was asked to send upstream.
+type apiCallRecord struct {
+	Method string
+	Path   string
+	Auth   string
+	Body   map[string]any
+}
+
+func serveAPICall(t *testing.T, rec *apiCallRecord, status int, reply string) *Client {
+	t.Helper()
+	return newTestClient(t, func(w http.ResponseWriter, r *http.Request) {
+		rec.Method, rec.Path, rec.Auth = r.Method, r.URL.Path, r.Header.Get("Authorization")
+		if err := json.NewDecoder(r.Body).Decode(&rec.Body); err != nil {
+			t.Errorf("api-call body is not JSON: %v", err)
+		}
+		w.WriteHeader(status)
+		io.WriteString(w, reply)
+	})
+}
+
+func TestCredentialTransportSendsThroughAPICall(t *testing.T) {
+	var rec apiCallRecord
+	c := serveAPICall(t, &rec, http.StatusOK,
+		`{"status_code":429,"header":{"retry-after":["120"],"Set-Cookie":["a=1","b=2"]},"body":"{\"error\":\"slow down\"}"}`)
+
+	client := &http.Client{Transport: c.CredentialTransport("72d933e7d4132669")}
+	req, err := http.NewRequestWithContext(context.Background(), http.MethodPost, "https://api.anthropic.com/api/oauth/usage?x=1", strings.NewReader(`{"k":"v"}`))
+	if err != nil {
+		t.Fatal(err)
 	}
-	if _, ok := q.Signal("Anthropic-Ratelimit-Unified-7d-Reset"); ok {
-		t.Error("an absent signal was reported")
+	req.Header.Set("Authorization", "Bearer "+TokenPlaceholder)
+	req.Header.Add("Accept", "a/b")
+	req.Header.Add("Accept", "c/d")
+	resp, err := client.Do(req)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer resp.Body.Close()
+
+	if rec.Method != http.MethodPost || rec.Path != APICallPath || rec.Auth != "Bearer "+testKey {
+		t.Errorf("proxy saw %s %s with %q, want POST %s with the management key", rec.Method, rec.Path, rec.Auth, APICallPath)
+	}
+	if rec.Body["auth_index"] != "72d933e7d4132669" || rec.Body["method"] != "POST" ||
+		rec.Body["url"] != "https://api.anthropic.com/api/oauth/usage?x=1" || rec.Body["data"] != `{"k":"v"}` {
+		t.Errorf("api-call = %v", rec.Body)
+	}
+	header, _ := rec.Body["header"].(map[string]any)
+	if header["Authorization"] != "Bearer $TOKEN$" {
+		t.Errorf("Authorization = %v, want the placeholder kept", header["Authorization"])
+	}
+	if header["Accept"] != "a/b, c/d" {
+		t.Errorf("Accept = %v, want the values joined", header["Accept"])
 	}
 
-	if q := creds[1].Quota; !q.ObservedAt.IsZero() || len(q.Signals) != 0 {
-		t.Errorf("a credential without quota = %#v, want zero", q)
+	if resp.StatusCode != 429 || resp.Status != "429 Too Many Requests" {
+		t.Errorf("status = %d %q", resp.StatusCode, resp.Status)
 	}
-	if q := creds[2].Quota; !q.ObservedAt.IsZero() {
-		t.Errorf("an unparseable observed_at = %s, want zero", q.ObservedAt)
+	if got := resp.Header.Get("Retry-After"); got != "120" {
+		t.Errorf("Retry-After = %q, want it canonicalized from retry-after", got)
+	}
+	if got := resp.Header.Values("Set-Cookie"); len(got) != 2 {
+		t.Errorf("Set-Cookie = %v, want both values", got)
+	}
+	body, _ := io.ReadAll(resp.Body)
+	if string(body) != `{"error":"slow down"}` || resp.ContentLength != int64(len(body)) {
+		t.Errorf("body = %q, length %d", body, resp.ContentLength)
+	}
+	if resp.Request != req {
+		t.Error("response does not carry its request")
+	}
+}
+
+func TestCredentialTransportWithoutBodySendsNoData(t *testing.T) {
+	var rec apiCallRecord
+	c := serveAPICall(t, &rec, http.StatusOK, `{"status_code":200,"body":"{}"}`)
+	req, _ := http.NewRequest(http.MethodGet, "https://api.anthropic.com/api/oauth/profile", nil)
+	resp, err := c.CredentialTransport("a").RoundTrip(req)
+	if err != nil {
+		t.Fatal(err)
+	}
+	resp.Body.Close()
+	if _, ok := rec.Body["data"]; ok {
+		t.Errorf("a request without a body sent data: %v", rec.Body["data"])
+	}
+	if resp.StatusCode != 200 || resp.Status != "200 OK" {
+		t.Errorf("status = %d %q", resp.StatusCode, resp.Status)
+	}
+}
+
+func TestCredentialTransportErrors(t *testing.T) {
+	for _, tt := range []struct {
+		name   string
+		status int
+		reply  string
+	}{
+		{"management failure", http.StatusBadGateway, `{"status_code":200,"body":"secret-account-data"}`},
+		{"management rejects key", http.StatusUnauthorized, ``},
+		{"zero status_code", http.StatusOK, `{"status_code":0,"body":"secret-account-data"}`},
+		{"missing status_code", http.StatusOK, `{"body":"secret-account-data"}`},
+		{"not JSON", http.StatusOK, `secret-account-data`},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			var rec apiCallRecord
+			c := serveAPICall(t, &rec, tt.status, tt.reply)
+			req, _ := http.NewRequest(http.MethodGet, "https://api.anthropic.com/api/oauth/usage", nil)
+			resp, err := c.CredentialTransport("a").RoundTrip(req)
+			if err == nil {
+				resp.Body.Close()
+				t.Fatalf("got status %d, want an error", resp.StatusCode)
+			}
+			if strings.Contains(err.Error(), "secret-account-data") {
+				t.Errorf("error carries the response body: %v", err)
+			}
+		})
 	}
 }
 

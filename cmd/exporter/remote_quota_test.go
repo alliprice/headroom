@@ -3,6 +3,7 @@ package main
 import (
 	"bytes"
 	"context"
+	"encoding/json"
 	"errors"
 	"io"
 	"log"
@@ -48,99 +49,228 @@ func captureLog(t *testing.T) *syncBuffer {
 	return buf
 }
 
-func TestRemoteFactoriesUseCLIProxyTimings(t *testing.T) {
-	factories := remoteFactories(defaultConfig())
+func TestRemoteFactoriesUseClaudeTimings(t *testing.T) {
+	client := &cliproxy.Client{BaseURL: "http://127.0.0.1:1"}
+	factories := remoteFactories(defaultConfig(), client)
 	if len(factories) != 1 || factories["claude"] == nil {
 		t.Fatalf("factories = %v, want claude only", factories)
 	}
 	s := factories["claude"](claudeCred("claude-alli", "Alli@Sibilance.io"))
-	if !s.remote || s.prov.ID != "claude" || s.key().account != "alli@sibilance.io" {
+	if !s.remote || s.prov.ID != "claude" || s.key().account != "alli@sibilance.io" || s.cooldown == nil || s.stop == nil {
 		t.Fatalf("remote state = %#v", s)
 	}
-	if s.interval != 5*time.Minute || s.maxAge != 6*time.Hour {
-		t.Fatalf("remote timings = %s/%s, want cliproxy relist 5m and max_age 6h", s.interval, s.maxAge)
+	if s.interval != 20*time.Minute || s.maxAge != 75*time.Minute {
+		t.Fatalf("remote timings = %s/%s, want the claude defaults 20m/75m", s.interval, s.maxAge)
 	}
 
 	cfg := defaultConfig()
-	cfg.CLIProxy.Relist, cfg.CLIProxy.MaxAge = "1m", "90m"
-	s = remoteFactories(cfg)["claude"](claudeCred("claude-alli", "alli@sibilance.io"))
-	if s.interval != time.Minute || s.maxAge != 90*time.Minute {
-		t.Fatalf("overridden timings = %s/%s, want 1m/90m", s.interval, s.maxAge)
+	cfg.Providers["claude"] = providerConfig{Interval: "5m", MaxAge: "30m"}
+	s = remoteFactories(cfg, client)["claude"](claudeCred("claude-alli", "alli@sibilance.io"))
+	if s.interval != 5*time.Minute || s.maxAge != 30*time.Minute {
+		t.Fatalf("overridden timings = %s/%s, want 5m/30m", s.interval, s.maxAge)
 	}
 }
 
-// The record's observed_at, not the time it was read, is the data's age: it
-// sets the timestamp, and max_age (6h) runs from it.
-func TestRemoteObservedAtDrivesTimestampAndFreshness(t *testing.T) {
-	for _, tt := range []struct {
-		age       time.Duration
-		wantFresh float64
-	}{
-		{5*time.Hour + 59*time.Minute, 1},
-		{6*time.Hour + time.Minute, 0},
-	} {
-		t.Run(tt.age.String(), func(t *testing.T) {
-			h := newRemoteHarness(t)
-			observed := time.Now().Add(-tt.age).Truncate(time.Second)
-			h.lister.set([]cliproxy.Credential{withQuota(claudeCred("claude-alli", "alli@sibilance.io"), observed, "0.3", "0.08")}, nil)
-			h.reconcile(t)
+// Anthropic's usage answer for a Max account, as the endpoint shapes it.
+const e2eUsageBody = `{
+  "five_hour":{"utilization":30,"resets_at":"2099-01-01T05:00:00Z"},
+  "seven_day":{"utilization":8,"resets_at":"2099-01-05T00:00:00Z"},
+  "limits":[{"kind":"weekly_scoped","scope":{"model":{"display_name":"Fable"}},"percent":12,"resets_at":"2099-01-05T00:00:00Z"}],
+  "extra_usage":{"is_enabled":true,"monthly_limit":10000,"used_credits":2500},
+  "iguana_necktie":{"utilization":5,"resets_at":"2099-02-01T00:00:00Z","limit_dollars":250,"used_dollars":12.5,"remaining_dollars":237.5}
+}`
 
-			families := gatherCollector(t, h.mc)
-			labels := map[string]string{"provider": "claude", "account": "alli@sibilance.io"}
-			if got := gaugeWith(t, families, "llm_scrape_timestamp_seconds", labels); got != float64(observed.Unix()) {
-				t.Errorf("timestamp = %v, want observed_at %d", got, observed.Unix())
+const e2eProfileBody = `{"organization":{"plan_display_name":"Ultra"}}`
+
+// fakeProxy serves the listing and the api-call the way CLIProxyAPI does, and
+// answers each upstream URL from a table.
+type fakeProxy struct {
+	*httptest.Server
+	mu       sync.Mutex
+	calls    []map[string]any
+	upstream map[string]fakeUpstream
+}
+
+type fakeUpstream struct {
+	status int
+	header map[string][]string
+	body   string
+}
+
+func newFakeProxy(t *testing.T, listing string) *fakeProxy {
+	t.Helper()
+	p := &fakeProxy{upstream: map[string]fakeUpstream{
+		"https://api.anthropic.com/api/oauth/usage":   {status: 200, body: e2eUsageBody},
+		"https://api.anthropic.com/api/oauth/profile": {status: 200, body: e2eProfileBody},
+	}}
+	p.Server = httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch r.URL.Path {
+		case cliproxy.AuthFilesPath:
+			io.WriteString(w, listing)
+		case cliproxy.APICallPath:
+			var call map[string]any
+			if err := json.NewDecoder(r.Body).Decode(&call); err != nil {
+				t.Errorf("api-call body: %v", err)
 			}
-			if got := gaugeWith(t, families, "llm_scrape_fresh", labels); got != tt.wantFresh {
-				t.Errorf("fresh = %v, want %v", got, tt.wantFresh)
-			}
-			// Old data that the listing did return is still a success.
-			if got := gaugeWith(t, families, "llm_scrape_success", labels); got != 1 {
-				t.Errorf("success = %v, want 1", got)
-			}
-			if tt.wantFresh == 0 {
-				assertNoUsageMetrics(t, families)
+			p.mu.Lock()
+			p.calls = append(p.calls, call)
+			up, ok := p.upstream[call["url"].(string)]
+			p.mu.Unlock()
+			if !ok {
+				w.WriteHeader(http.StatusBadGateway)
 				return
 			}
-			weekly := map[string]string{"account": "alli@sibilance.io", "category": "Weekly"}
-			if got := gaugeWith(t, families, "llm_quota_utilization_ratio", weekly); got != 0.08 {
-				t.Errorf("Weekly = %v, want 0.08", got)
-			}
-			// The 5h window reset two hours after the observation, so it has
-			// rolled over: zero used, no reset time.
-			session := map[string]string{"account": "alli@sibilance.io", "category": "Session"}
-			if got := gaugeWith(t, families, "llm_quota_utilization_ratio", session); got != 0 {
-				t.Errorf("rolled-over Session = %v, want 0", got)
-			}
-			for _, m := range families["llm_quota_reset_timestamp_seconds"].Metric {
-				for _, l := range m.Label {
-					if l.GetName() == "category" && l.GetValue() == "Session" {
-						t.Error("rolled-over Session still has a reset timestamp")
-					}
-				}
-			}
-		})
+			json.NewEncoder(w).Encode(map[string]any{"status_code": up.status, "header": up.header, "body": up.body})
+		default:
+			w.WriteHeader(http.StatusNotFound)
+		}
+	}))
+	t.Cleanup(p.Close)
+	return p
+}
+
+func (p *fakeProxy) set(url string, up fakeUpstream) {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	p.upstream[url] = up
+}
+
+func (p *fakeProxy) client() *cliproxy.Client {
+	return &cliproxy.Client{BaseURL: p.URL, Key: func() (string, error) { return "mgmt", nil }, HTTP: p.Client()}
+}
+
+const e2eListing = `{"files":[
+  {"name":"claude-3334dadd-alli@sibilance.io.json","provider":"claude","email":"alli@sibilance.io","auth_index":"2a","status":"active"},
+  {"name":"codex-69fac321-dprice@gmail.com-pro.json","provider":"codex","email":"dprice@gmail.com","auth_index":"f6"}
+]}`
+
+// newRealRemoteCollector lists the fake proxy through the real client and
+// returns the state it made for alli, which has not polled yet.
+func newRealRemoteCollector(t *testing.T, p *fakeProxy) (*multiCollector, *providerState) {
+	t.Helper()
+	// Nothing may reach Anthropic except through the proxy.
+	stray := &failingTransport{}
+	oldTransport := http.DefaultTransport
+	http.DefaultTransport = stray
+	t.Cleanup(func() {
+		http.DefaultTransport = oldTransport
+		stray.mu.Lock()
+		defer stray.mu.Unlock()
+		if len(stray.urls) != 0 {
+			t.Errorf("requests outside the proxy client: %v", stray.urls)
+		}
+	})
+
+	client := p.client()
+	mc := newMultiCollector()
+	mc.startState = func(*providerState) {}
+	mc.enableRemote(client, remoteFactories(defaultConfig(), client), time.Hour)
+	if err := mc.reconcile(context.Background()); err != nil {
+		t.Fatal(err)
+	}
+	mc.mu.Lock()
+	defer mc.mu.Unlock()
+	if len(mc.remote) != 1 {
+		t.Fatalf("remote states = %d, want alli only (codex has no remote reader)", len(mc.remote))
+	}
+	return mc, mc.remote[stateKey{"claude", "alli@sibilance.io"}]
+}
+
+// End to end through the real cliproxy client: a remote account's fetch asks
+// Anthropic for usage and profile as its credential, through the api-call.
+func TestRemoteFetchReadsUsageAndPlanThroughAPICall(t *testing.T) {
+	p := newFakeProxy(t, e2eListing)
+	mc, s := newRealRemoteCollector(t, p)
+
+	if err := s.fetch(); err != nil {
+		t.Fatal(err)
+	}
+
+	p.mu.Lock()
+	urls := make([]string, 0, len(p.calls))
+	for _, call := range p.calls {
+		urls = append(urls, call["url"].(string))
+		if call["auth_index"] != "2a" || call["method"] != "GET" {
+			t.Errorf("api-call = %v, want GET as credential 2a", call)
+		}
+		header, _ := call["header"].(map[string]any)
+		if header["Authorization"] != "Bearer $TOKEN$" {
+			t.Errorf("Authorization = %v, want the placeholder", header["Authorization"])
+		}
+	}
+	p.mu.Unlock()
+	if want := "https://api.anthropic.com/api/oauth/usage,https://api.anthropic.com/api/oauth/profile"; strings.Join(urls, ",") != want {
+		t.Fatalf("upstream URLs = %v, want usage then profile", urls)
+	}
+
+	families := gatherCollector(t, mc)
+	account := "alli@sibilance.io"
+	for category, want := range map[string]float64{"Session": 0.3, "Weekly": 0.08, "Fable": 0.12} {
+		labels := map[string]string{"account": account, "category": category}
+		if got := gaugeWith(t, families, "llm_quota_utilization_ratio", labels); got != want {
+			t.Errorf("%s = %v, want %v", category, got, want)
+		}
+	}
+	if got := gaugeWith(t, families, "llm_extra_utilization_ratio", map[string]string{"account": account}); got != 0.25 {
+		t.Errorf("extra utilization = %v, want 0.25", got)
+	}
+	credit := map[string]string{"account": account, "credit": "Cloud sessions"}
+	if got := gaugeWith(t, families, "llm_credit_limit_dollars", credit); got != 250 {
+		t.Errorf("credit limit = %v, want 250", got)
+	}
+	if got := gaugeWith(t, families, "llm_plan_info", map[string]string{"account": account, "plan": "Ultra"}); got != 1 {
+		t.Errorf("plan info = %v, want 1", got)
+	}
+	for _, name := range []string{"llm_scrape_success", "llm_scrape_fresh"} {
+		if got := gaugeWith(t, families, name, map[string]string{"account": account}); got != 1 {
+			t.Errorf("%s = %v, want 1", name, got)
+		}
 	}
 }
 
-func TestRemoteWithoutSignalsIsNotASuccess(t *testing.T) {
+// A 429 from Anthropic arrives through the api-call as an upstream status; its
+// Retry-After pushes the next poll out like it does for a local login.
+func TestRemoteUpstream429HonorsRetryAfter(t *testing.T) {
 	logs := captureLog(t)
-	h := newRemoteHarness(t)
-	h.lister.set([]cliproxy.Credential{claudeCred("claude-new", "new@example.com")}, nil)
-	h.reconcile(t)
+	p := newFakeProxy(t, e2eListing)
+	p.set("https://api.anthropic.com/api/oauth/usage", fakeUpstream{
+		status: 429, header: map[string][]string{"Retry-After": {"2593"}}, body: `{"error":"rate_limit"}`,
+	})
+	_, s := newRealRemoteCollector(t, p)
 
-	families := gatherCollector(t, h.mc)
-	labels := map[string]string{"account": "new@example.com"}
-	for _, name := range []string{"llm_scrape_success", "llm_scrape_fresh"} {
-		if got := gaugeWith(t, families, name, labels); got != 0 {
-			t.Errorf("%s = %v, want 0", name, got)
-		}
+	err := s.fetch()
+	if err == nil {
+		t.Fatal("a 429 was a success")
 	}
-	if _, ok := families["llm_scrape_timestamp_seconds"]; ok {
-		t.Error("an account with no record has a timestamp")
+	wait, ok := provider.RetryAfter(err)
+	if !ok || wait != 2593*time.Second {
+		t.Fatalf("RetryAfter = %s, %v; want 2593s", wait, ok)
 	}
-	assertNoUsageMetrics(t, families)
-	if !strings.Contains(logs.String(), "[claude new@example.com via cliproxy] fetch error: no quota observed yet") {
-		t.Errorf("log does not say no quota was observed:\n%s", logs)
+	if delay := nextDelay(s.interval, err); delay != 2593*time.Second || delay <= s.interval {
+		t.Fatalf("next delay = %s, want the Retry-After past the %s interval", delay, s.interval)
+	}
+	s.mu.RLock()
+	success := s.lastSuccess
+	s.mu.RUnlock()
+	if success {
+		t.Error("a 429 left the state a success")
+	}
+	if strings.Contains(logs.String(), "rate_limit") {
+		t.Errorf("log carries the upstream body:\n%s", logs)
+	}
+}
+
+// A proxy that fails the api-call is a failed read, not an upstream answer.
+func TestRemoteProxyFailureIsAFailedRead(t *testing.T) {
+	p := newFakeProxy(t, e2eListing)
+	p.mu.Lock()
+	delete(p.upstream, "https://api.anthropic.com/api/oauth/usage") // the proxy answers 502
+	p.mu.Unlock()
+	_, s := newRealRemoteCollector(t, p)
+	if err := s.fetch(); err == nil {
+		t.Fatal("a proxy failure was a success")
+	} else if _, ok := provider.RetryAfter(err); ok {
+		t.Fatalf("a proxy failure carried a Retry-After: %v", err)
 	}
 }
 
@@ -156,79 +286,6 @@ func (f *failingTransport) RoundTrip(r *http.Request) (*http.Response, error) {
 	f.urls = append(f.urls, r.URL.String())
 	f.mu.Unlock()
 	return nil, errors.New("unexpected HTTP request")
-}
-
-// End to end through the real cliproxy client: reading a remote account
-// sends the proxy one listing request and nothing else, and never reaches
-// Anthropic.
-func TestRemoteReadMakesNoUpstreamCalls(t *testing.T) {
-	stray := &failingTransport{}
-	oldTransport := http.DefaultTransport
-	http.DefaultTransport = stray
-	t.Cleanup(func() { http.DefaultTransport = oldTransport })
-
-	observed := time.Now().Add(-10 * time.Minute).UTC().Format(time.RFC3339Nano)
-	listing := `{"files":[
-	  {"name":"claude-3334dadd-alli@sibilance.io.json","provider":"claude","email":"alli@sibilance.io","auth_index":"2a",
-	   "quota":{"observed_at":"` + observed + `","signals":{
-	     "Anthropic-Ratelimit-Unified-5h-Utilization":"0.3","Anthropic-Ratelimit-Unified-5h-Reset":"4102444800",
-	     "Anthropic-Ratelimit-Unified-5h-Status":"allowed","Anthropic-Ratelimit-Unified-7d-Utilization":"0.08",
-	     "Anthropic-Ratelimit-Unified-7d-Reset":"4102444800","Anthropic-Ratelimit-Unified-7d-Status":"rejected"}}},
-	  {"name":"codex-69fac321-dprice@gmail.com-pro.json","provider":"codex","email":"dprice@gmail.com","auth_index":"f6",
-	   "quota":{"observed_at":"` + observed + `","signals":{"X-Codex-Primary-Used-Percent":"12"}}}
-	]}`
-
-	var mu sync.Mutex
-	var paths []string
-	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		mu.Lock()
-		paths = append(paths, r.Method+" "+r.URL.Path)
-		mu.Unlock()
-		if r.URL.Path != cliproxy.AuthFilesPath {
-			w.WriteHeader(http.StatusNotFound)
-			return
-		}
-		io.WriteString(w, listing)
-	}))
-	t.Cleanup(srv.Close)
-
-	client := &cliproxy.Client{BaseURL: srv.URL, Key: func() (string, error) { return "mgmt", nil }, HTTP: srv.Client()}
-	mc := newMultiCollector()
-	mc.enableRemote(client, remoteFactories(defaultConfig()), time.Hour)
-	for i := 0; i < 3; i++ {
-		if err := mc.reconcile(context.Background()); err != nil {
-			t.Fatal(err)
-		}
-	}
-
-	mu.Lock()
-	got := strings.Join(paths, ",")
-	mu.Unlock()
-	want := strings.Repeat("GET "+cliproxy.AuthFilesPath+",", 3)
-	if got != strings.TrimSuffix(want, ",") {
-		t.Errorf("proxy saw %s, want only three listings", got)
-	}
-	stray.mu.Lock()
-	if len(stray.urls) != 0 {
-		t.Errorf("requests outside the proxy client: %v", stray.urls)
-	}
-	stray.mu.Unlock()
-
-	families := gatherCollector(t, mc)
-	session := map[string]string{"provider": "claude", "account": "alli@sibilance.io", "category": "Session"}
-	if got := gaugeWith(t, families, "llm_quota_utilization_ratio", session); got != 0.3 {
-		t.Errorf("Session = %v, want 0.3", got)
-	}
-	weekly := map[string]string{"provider": "claude", "account": "alli@sibilance.io", "category": "Weekly"}
-	if got := gaugeWith(t, families, "llm_quota_utilization_ratio", weekly); got != 1 {
-		t.Errorf("rejected Weekly = %v, want 1", got)
-	}
-	if n := len(families["llm_scrape_success"].Metric); n != 1 {
-		t.Errorf("%d accounts emitted, want alli only (codex has no remote reader)", n)
-	}
-	if _, ok := families["llm_credit_limit_dollars"]; ok {
-		t.Error("a remote account emitted credits; headers carry none")
-	}
 }
 
 func TestLogWait(t *testing.T) {

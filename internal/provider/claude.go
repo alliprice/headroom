@@ -13,6 +13,7 @@ import (
 	"path/filepath"
 	"sort"
 	"strings"
+	"sync"
 	"time"
 	"unicode"
 
@@ -22,6 +23,8 @@ import (
 const (
 	claudeDefaultBaseURL = "https://api.anthropic.com"
 	claudeUsagePath      = "/api/oauth/usage"
+	claudeProfilePath    = "/api/oauth/profile"
+	claudePlanMaxAge     = 6 * time.Hour
 	claudeOAuthBeta      = "oauth-2025-04-20"
 	claudeHTTPTimeout    = 10 * time.Second
 )
@@ -38,18 +41,65 @@ type ClaudeSource struct {
 	// a profile that owns its own token (not the shared credential chain) sets
 	// this, so a refresh here never races Claude Code.
 	Refresh func() (string, error)
+	// ReadPlan makes each successful usage read also read the account's
+	// profile, for the plan name. The profile is read again only every six
+	// hours; a plan changes rarely and the endpoint is rate limited.
+	ReadPlan bool
 }
 
 // NewClaude builds a Claude provider over src.
 func NewClaude(src ClaudeSource) Provider {
+	plans := &claudePlanCache{}
 	return Provider{
 		ID:          "claude",
 		DisplayName: "Claude",
 		CategoryIDs: []string{"five_hour", "seven_day", "seven_day_opus"},
 		Probe:       nil, // always attempted
-		Fetch:       func() (*FetchResult, bool, error) { return fetchClaude(src) },
+		Fetch:       func() (*FetchResult, bool, error) { return fetchClaude(src, plans) },
 		Demo:        demoClaude,
 	}
+}
+
+// claudePlanCache holds the plan one provider instance last read.
+type claudePlanCache struct {
+	mu      sync.Mutex
+	token   string // the token the plan was read with
+	plan    string
+	readAt  time.Time // the last successful profile read; zero before one
+	retryAt time.Time // no read before this, after a failure that named a wait
+}
+
+// claudeNow is the clock the plan cache ages by.
+var claudeNow = time.Now
+
+// get returns the plan for token, reading the profile first when the last
+// successful read is old enough. A different token may be a different account
+// (a local login switched, or its token was refreshed), so it drops what was
+// cached before reading: a failed read then yields no plan rather than the
+// previous account's. Otherwise a failed read keeps the previous plan and is
+// tried again at the next call, or after the wait the server named.
+func (c *claudePlanCache) get(token string, read func() (string, error)) string {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	now := claudeNow()
+	if token != c.token {
+		c.token, c.plan, c.readAt, c.retryAt = token, "", time.Time{}, time.Time{}
+	}
+	if !c.readAt.IsZero() && now.Sub(c.readAt) < claudePlanMaxAge {
+		return c.plan
+	}
+	if now.Before(c.retryAt) {
+		return c.plan
+	}
+	plan, err := read()
+	if err != nil {
+		if wait, ok := RetryAfter(err); ok {
+			c.retryAt = now.Add(wait)
+		}
+		return c.plan
+	}
+	c.plan, c.readAt, c.retryAt = plan, now, time.Time{}
+	return plan
 }
 
 // Claude is the provider for the local Claude Code login.
@@ -316,7 +366,7 @@ func titleCase(s string) string {
 	return strings.Join(words, " ")
 }
 
-func fetchClaude(src ClaudeSource) (*FetchResult, bool, error) {
+func fetchClaude(src ClaudeSource, plans *claudePlanCache) (*FetchResult, bool, error) {
 	getToken := src.Token
 	if getToken == nil {
 		getToken = claudeGetAccessToken
@@ -342,7 +392,8 @@ func fetchClaude(src ClaudeSource) (*FetchResult, bool, error) {
 		if refreshed, rerr := src.Refresh(); rerr != nil {
 			return nil, true, humanize("Claude", rerr)
 		} else {
-			data, err = fetchClaudeAPI(client, baseURL, refreshed)
+			token = refreshed
+			data, err = fetchClaudeAPI(client, baseURL, token)
 		}
 	}
 	if err != nil {
@@ -350,7 +401,22 @@ func fetchClaude(src ClaudeSource) (*FetchResult, bool, error) {
 	}
 
 	cats, extra := parseClaude(data)
-	return &FetchResult{Categories: cats, Extra: extra, Credits: parseClaudeCredits(data)}, false, nil
+	result := &FetchResult{Categories: cats, Extra: extra, Credits: parseClaudeCredits(data)}
+	if src.ReadPlan && plans != nil {
+		result.Plan = plans.get(token, func() (string, error) { return fetchClaudePlan(client, baseURL, token) })
+	}
+	return result, false, nil
+}
+
+// fetchClaudePlan reads the subscription's plan name from the profile API.
+func fetchClaudePlan(client *http.Client, baseURL, token string) (string, error) {
+	data, err := fetchClaudeGET(client, baseURL, claudeProfilePath, token)
+	if err != nil {
+		return "", err
+	}
+	org, _ := data["organization"].(map[string]any)
+	name, _ := parse.AsString(org["plan_display_name"])
+	return strings.TrimSpace(name), nil
 }
 
 // isClaudeAuthError reports whether err is the usage endpoint turning a token
@@ -366,7 +432,13 @@ func isClaudeAuthError(err error) bool {
 // that names a Retry-After comes back as a *RetryAfterError for the caller to
 // honor.
 func fetchClaudeAPI(client *http.Client, baseURL, token string) (map[string]any, error) {
-	req, err := http.NewRequest(http.MethodGet, strings.TrimRight(baseURL, "/")+claudeUsagePath, nil)
+	return fetchClaudeGET(client, baseURL, claudeUsagePath, token)
+}
+
+// fetchClaudeGET reads one JSON object from an OAuth endpoint of the Claude
+// API.
+func fetchClaudeGET(client *http.Client, baseURL, path, token string) (map[string]any, error) {
+	req, err := http.NewRequest(http.MethodGet, strings.TrimRight(baseURL, "/")+path, nil)
 	if err != nil {
 		return nil, fmt.Errorf("Network error: %w", err)
 	}
